@@ -1,54 +1,71 @@
 import os
 import json
+import threading
 import numpy as np
 from PIL import Image
 
 
-class DiseaseService: 
+class DiseaseService:
     def __init__(self):
         self.feature_extractor = None
         self.classifier = None
         self.class_indices = None
         self.img_size = 128
         self.disease_info = {}
-        self._loaded = False
+        self._loaded = False          # TF model actually in memory
+        self._available = False       # trained files exist on disk
+        self._lock = threading.Lock()
+        self._classifier_path = None
+        self._classes_path = None
+        self._size_path = None
 
     def load(self, model_dir, disease_info_path):
-        classifier_path = os.path.join(model_dir, "disease_classifier.keras")
-        classes_path = os.path.join(model_dir, "class_indices.json")
-        size_path = os.path.join(model_dir, "img_size.json")
+        """Startup: only check files + read small JSON. No TensorFlow here."""
+        self._classifier_path = os.path.join(model_dir, "disease_classifier.keras")
+        self._classes_path = os.path.join(model_dir, "class_indices.json")
+        self._size_path = os.path.join(model_dir, "img_size.json")
 
         if os.path.exists(disease_info_path):
             with open(disease_info_path) as f:
                 self.disease_info = json.load(f)
 
-        if not (os.path.exists(classifier_path) and os.path.exists(classes_path)):
+        if not (os.path.exists(self._classifier_path) and os.path.exists(self._classes_path)):
             print(f"[DiseaseService] Trained model not found in {model_dir}. "
-                  f"See ml/disease_detection/README.md to train it (uses kagglehub PlantVillage dataset).")
+                  f"See ml/disease_detection/README.md to train it.")
             return
 
-        # Import TF lazily - keeps app startup fast if disease model isn't trained yet
-        import tensorflow as tf
-        from tensorflow.keras.applications.resnet50 import ResNet50
+        self._available = True
+        print("[DiseaseService] Model files found. Will load on first request.")
 
-        if os.path.exists(size_path):
-            with open(size_path) as f:
-                self.img_size = json.load(f)["img_size"]
+    def _ensure_loaded(self):
+        if self._loaded:
+            return
+        with self._lock:
+            if self._loaded:
+                return
 
-        with open(classes_path) as f:
-            self.class_indices = json.load(f)
+            import tensorflow as tf
+            from tensorflow.keras.applications.resnet50 import ResNet50
 
-        self.feature_extractor = ResNet50(
-            weights="imagenet", include_top=False, pooling="avg",
-            input_shape=(self.img_size, self.img_size, 3),
-        )
-        self.feature_extractor.trainable = False
-        self.classifier = tf.keras.models.load_model(classifier_path)
-        self._loaded = True
-        print("[DiseaseService] Disease detection model loaded.")
+            if os.path.exists(self._size_path):
+                with open(self._size_path) as f:
+                    self.img_size = json.load(f)["img_size"]
+
+            with open(self._classes_path) as f:
+                self.class_indices = json.load(f)
+
+            self.feature_extractor = ResNet50(
+                weights="imagenet", include_top=False, pooling="avg",
+                input_shape=(self.img_size, self.img_size, 3),
+            )
+            self.feature_extractor.trainable = False
+            self.classifier = tf.keras.models.load_model(self._classifier_path)
+            self._loaded = True
+            print("[DiseaseService] Disease detection model loaded.")
 
     def is_ready(self):
-        return self._loaded
+        # True if trained files exist (health check stays light, no TF load)
+        return self._available
 
     def _preprocess(self, image_path):
         from tensorflow.keras.applications.resnet50 import preprocess_input
@@ -58,10 +75,12 @@ class DiseaseService:
         return np.expand_dims(arr, axis=0)
 
     def predict(self, image_path):
-        if not self._loaded:
+        if not self._available:
             raise RuntimeError(
                 "Disease model not trained yet. See backend/ml/disease_detection/README.md"
             )
+
+        self._ensure_loaded()
 
         x = self._preprocess(image_path)
         features = self.feature_extractor.predict(x, verbose=0)
