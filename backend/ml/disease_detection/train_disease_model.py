@@ -49,7 +49,7 @@ BATCH_SIZE = 32
 
 
 def build_feature_extractor():
-    base = ResNet50(weights="imagenet", include_top=False, pooling="avg",
+    base = ResNet50(weights=None, include_top=False, pooling="avg",
                      input_shape=(IMG_SIZE, IMG_SIZE, 3))
     base.trainable = False  # freeze - this is the key "lightweight" trick
     return base
